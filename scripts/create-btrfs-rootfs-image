@@ -1,0 +1,198 @@
+#!/bin/bash
+
+set -o nounset
+set -o errexit
+set -o pipefail
+
+print_error()
+{
+    local MESSAGE="${1}"
+    >&2 echo -e "\033[91mError: ${MESSAGE}\033[0m"
+}
+
+print_success()
+{
+    local MESSAGE="${1}"
+    echo -e "\033[32mSuccess: ${MESSAGE}\033[0m"
+}
+
+print_error_and_exit()
+{
+    local MESSAGE="${1}"
+    print_error "${MESSAGE}"
+    exit 1
+}
+
+unexpected_exit()
+{
+    print_error "Going to clean up after abnormal script termination."
+    if [ -f "${TEMPDIR}"/baseline_mnt ]
+    then
+        ${SUDO_COMMAND} umount "${TEMPDIR}"/baseline_mnt/ || true
+    fi
+    if [ -f "${TEMPDIR}"/target_mnt ]
+    then
+        ${SUDO_COMMAND} umount "${TEMPDIR}"/target_mnt/ || true
+    fi
+    rm -rf "${TEMPDIR}"
+    trap - EXIT
+    print_error_and_exit "Abnormal script termination."
+}
+
+if [[ $# -ne 1  && $# -ne 2 ]]
+then
+    print_error_and_exit "Wrong number of parameters.\
+                          \nUsage: sudo ${0} TARGET_ARTIFACT.mender\
+                          \n       sudo ${0} BASELINE_ARTIFACT.mender TARGET_ARTIFACT.mender"
+fi
+
+CREATE_DELTA=false
+if [[ $# -eq 2 ]]
+then
+    CREATE_DELTA=true
+fi
+
+SUDO_COMMAND=""
+if [ "$EUID" -ne 0 ]
+then
+    SUDO_COMMAND="sudo"
+fi
+
+MENDER_ARTIFACT_MAJOR="$(mender-artifact --version | cut -d" " -f3 | cut -d"." -f1)"
+
+if [ ! "${MENDER_ARTIFACT_MAJOR}" -ge 4 ]
+then
+    print_error_and_exit "The mender-artifact binary is too old (>= 4.0.0 required)."
+fi
+
+${SUDO_COMMAND} true
+
+if ${CREATE_DELTA}
+then
+    BASELINE_ARTIFACT="${1}"
+    TARGET_ARTIFACT="${2}"
+    ROOTFS_IMAGE=rootfs-btrfs.inc
+
+    if [ ! -f "${BASELINE_ARTIFACT}"  ]
+    then
+        print_error_and_exit "Baseline artifact ${BASELINE_ARTIFACT} not found."
+    fi
+else
+    TARGET_ARTIFACT="${1}"
+    ROOTFS_IMAGE=rootfs-btrfs.full
+fi
+
+if [ ! -f "${TARGET_ARTIFACT}"  ]
+then
+    print_error_and_exit "Target artifact ${TARGET_ARTIFACT} not found."
+fi
+
+WORKDIR="$(pwd)"
+TEMPDIR="$(mktemp -p "${WORKDIR}/artifacts/" -d -t .tmp.XXXXXXXX)"
+CURRENT_USER="$(id -u -n)"
+CURRENT_GROUP="$(id -g -n)"
+trap "unexpected_exit" EXIT
+
+if ${CREATE_DELTA}
+then
+    mkdir -p "${TEMPDIR}"/baseline/files
+    mkdir -p "${TEMPDIR}"/baseline_mnt
+    BASELINE_ARTIFACT_YAML="$(mender-artifact read "${BASELINE_ARTIFACT}")"
+    BASELINE_UPDATE_TYPE="$(echo "${BASELINE_ARTIFACT_YAML}" | yq '.Updates[0].Type' | tr -d '"')"
+    BASELINE_ROOTFS_FILE="$(echo "${BASELINE_ARTIFACT_YAML}" | yq '.Updates[0].Files[0].name' | tr -d '"')"
+    BASELINE="$(echo "${BASELINE_ARTIFACT_YAML}" | yq '.Updates[0].Provides."rootfs-image.baseline"' | tr -d '"')"
+
+    if [ "${BASELINE_UPDATE_TYPE}" != "rootfs-image" ]
+    then
+        print_error_and_exit "Baseline mender artifact has wrong type: ${BASELINE_UPDATE_TYPE}"
+    fi
+fi
+
+mkdir -p "${TEMPDIR}"/target/files
+mkdir -p "${TEMPDIR}"/target/scripts
+mkdir -p "${TEMPDIR}"/target_mnt
+
+TARGET_ARTIFACT_YAML="$(mender-artifact read "${TARGET_ARTIFACT}")"
+TARGET_UPDATE_TYPE="$(echo "${TARGET_ARTIFACT_YAML}" | yq '.Updates[0].Type' | tr -d '"')"
+TARGET_ROOTFS_FILE="$(echo "${TARGET_ARTIFACT_YAML}" | yq '.Updates[0].Files[0].name' | tr -d '"')"
+TARGET_ROOTFS_VERSION="$(echo "${TARGET_ARTIFACT_YAML}" | yq '.Updates[0].Provides."rootfs-image.version"' | tr -d '"')"
+TARGET_NAME="$(echo "${TARGET_ARTIFACT_YAML}" | yq '."Mender Artifact".Name' | tr -d '"')"
+
+if [ "${TARGET_UPDATE_TYPE}" != "rootfs-image" ]
+then
+    print_error_and_exit "Target mender artifact has wrong type: ${TARGET_UPDATE_TYPE}"
+fi
+
+COMPATIBLE_DEVICES=()
+for type in $(echo "${TARGET_ARTIFACT_YAML}" | yq '."Mender Artifact"."Compatible types"[]')
+do
+    DEVICE_TYPE="$(echo "${type}" | tr -d '"')"
+    COMPATIBLE_DEVICES+=( "--compatible-types" "${DEVICE_TYPE}" )
+done
+
+STATE_SCRIPTS=()
+for script in $(echo "${TARGET_ARTIFACT_YAML}" | yq '."Mender Artifact"."State scripts"[]')
+do
+    STATE_SCRIPT="${TEMPDIR}"/target/scripts/"$(echo "${script}" | tr -d '"')"
+    STATE_SCRIPTS+=( "--script" "${STATE_SCRIPT}" )
+done
+
+echo "Extracting existing artifacts..."
+if ${CREATE_DELTA}
+then
+    mender-artifact dump --files "${TEMPDIR}"/baseline/files/ "${BASELINE_ARTIFACT}"
+fi
+mender-artifact dump --files "${TEMPDIR}"/target/files/ "${TARGET_ARTIFACT}"
+mender-artifact dump --scripts "${TEMPDIR}"/target/scripts/ "${TARGET_ARTIFACT}"
+
+echo "Creating btrfs artifact..."
+${SUDO_COMMAND} mount -t btrfs -o subvolid=5 -o noatime "${TEMPDIR}"/target/files/"${TARGET_ROOTFS_FILE}" "${TEMPDIR}"/target_mnt/
+
+BONUS_PROVIDES_DEPENDS=()
+if ${CREATE_DELTA}
+then
+    ${SUDO_COMMAND} mount -t btrfs -o subvolid=5 -o noatime "${TEMPDIR}"/baseline/files/"${BASELINE_ROOTFS_FILE}" "${TEMPDIR}"/baseline_mnt/
+    ${SUDO_COMMAND} mv "${TEMPDIR}"/baseline_mnt/factory "${TEMPDIR}"/baseline_mnt/baseline
+    ${SUDO_COMMAND} btrfs -q subvolume snapshot "${TEMPDIR}"/baseline_mnt/baseline "${TEMPDIR}"/baseline_mnt/work
+    ${SUDO_COMMAND} rsync --numeric-ids --xattrs --acls --hard-links --archive --no-times --delete --checksum "${TEMPDIR}"/target_mnt/factory/ "${TEMPDIR}"/baseline_mnt/work/
+    ${SUDO_COMMAND} btrfs -q subvolume snapshot -r "${TEMPDIR}"/baseline_mnt/work "${TEMPDIR}"/baseline_mnt/factory
+    ${SUDO_COMMAND} btrfs -q send --proto 2 -p "${TEMPDIR}"/baseline_mnt/baseline "${TEMPDIR}"/baseline_mnt/factory -f "${TEMPDIR}"/"${ROOTFS_IMAGE}"
+    ${SUDO_COMMAND} umount "${TEMPDIR}"/baseline_mnt/
+    NEW_ARTIFACT_NAME="${TARGET_NAME}-baseline-${BASELINE}"
+    BONUS_PROVIDES_DEPENDS=(
+    "--depends" "rootfs-image.baseline:${BASELINE}"
+    "--provides" "rootfs-image.factory:${NEW_ARTIFACT_NAME}"
+    "--provides" "rootfs-image.baseline:${BASELINE}"
+    )
+else
+    ${SUDO_COMMAND} btrfs -q send --proto 2 "${TEMPDIR}"/target_mnt/factory -f "${TEMPDIR}"/"${ROOTFS_IMAGE}"
+    NEW_ARTIFACT_NAME="${TARGET_NAME}-btrfs-subvolume"
+    BONUS_PROVIDES_DEPENDS=(
+    "--provides" "rootfs-image.factory:${TARGET_ROOTFS_VERSION}"
+    "--provides" "rootfs-image.baseline:${TARGET_ROOTFS_VERSION}"
+    )
+fi
+${SUDO_COMMAND} chown "${CURRENT_USER}":"${CURRENT_GROUP}" "${TEMPDIR}"/"${ROOTFS_IMAGE}"
+${SUDO_COMMAND} umount "${TEMPDIR}"/target_mnt/
+
+mender-artifact write module-image --type btrfs-rootfs-image \
+    "${COMPATIBLE_DEVICES[@]}" \
+    --compression zstd_best \
+    --artifact-name "${NEW_ARTIFACT_NAME}" \
+    --file "${TEMPDIR}"/"${ROOTFS_IMAGE}" --version 3 \
+    --no-default-software-version \
+    --no-default-clears-provides \
+    --provides rootfs-image.version:"${TARGET_ROOTFS_VERSION}" \
+    "${BONUS_PROVIDES_DEPENDS[@]}" \
+    --clears-provides "rootfs-image.*" \
+    --clears-provides artifact_group \
+    --clears-provides rootfs_image_checksum \
+    "${STATE_SCRIPTS[@]}" \
+    --output-path "${TEMPDIR}"/"${NEW_ARTIFACT_NAME}.mender"
+
+mv "${TEMPDIR}"/"${NEW_ARTIFACT_NAME}.mender" "${WORKDIR}/artifacts/"
+rm -r "${TEMPDIR}"
+
+print_success "${WORKDIR}/artifacts/${NEW_ARTIFACT_NAME}.mender created!"
+
+trap - EXIT

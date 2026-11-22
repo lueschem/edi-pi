@@ -98,7 +98,7 @@
 
 - name: Copy the btrfs-delta-roofs-image module script.
   copy:
-    src: btrfs-delta-rootfs-image
+    src: btrfs-rootfs-image
     dest: /usr/share/mender/modules/v3/
     mode: 0755
   when: rootfs_partition_type == "btrfs"
